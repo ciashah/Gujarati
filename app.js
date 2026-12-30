@@ -267,7 +267,8 @@ function progress(id, ready) {
     parent && h('button.back', { onclick: parents }, '‹ Everyone'),
     h('h1', parent ? `${r.name}’s progress` : 'Your progress'),
     h('p.sub', r.lastDay ? `Last practised ${longDay(new Date(`${r.lastDay}T12:00`))}.` : 'No practice yet. Finish a lesson and it will show up here.'),
-    h('.stats', stat(`${r.learned} of ${r.total}`, 'phrases learned'), stat(r.sticking, 'remembered over several days'),
+    h('.stats', stat(r.coins, `coins, ${r.toNext} to the next £${S.REWARD_POUNDS}`), stat(`£${r.pounds}`, 'earned in total'),
+      stat(`${r.learned} of ${r.total}`, 'phrases learned'), stat(r.sticking, 'remembered over several days'),
       stat(r.days, 'days practised in the last 30'), stat(r.firstTime == null ? '–' : `${r.firstTime}%`, 'right first time, last 30 days')),
     h('h2', 'Phrases practised each day'), dayChart(r.daily),
     h('h2', 'Topics'), h('ul.meters', r.topics.map((t) => h('li', h('div', h('b', t.title), h('small', `${t.learned} of ${t.total} learned, ${t.sticking} remembered`)),
@@ -295,6 +296,7 @@ function dayChart(days) {
 }
 async function shareReport(r, status) {
   const text = [`${r.name}’s Gujarati progress, ${new Date().toLocaleDateString()}`,
+    `Coins: ${r.coins}. Earned: £${r.pounds}.`,
     `Learned ${r.learned} of ${r.total} phrases; ${r.sticking} remembered over several days.`,
     `Practised on ${r.days} of the last 30 days.${r.firstTime == null ? '' : ` Right first time: ${r.firstTime}%.`}`, '',
     ...r.topics.map((t) => `${t.title}: ${t.learned} of ${t.total}`),
@@ -305,6 +307,43 @@ async function shareReport(r, status) {
   } catch (e) { if (e.name !== 'AbortError') status.textContent = 'Sharing didn’t work on this device.'; }
 }
 
+// ---- coins ----
+const coins = (n) => `${n} coin${n === 1 ? '' : 's'}`;
+function purseBar() {
+  const p = S.myPurse();
+  return h('section.purse', h('i.coin', { 'aria-hidden': 'true' }),
+    h('div', h('b', `${coins(p.coins)}, £${p.pounds} earned`),
+      h('progress', { max: S.COINS_PER_REWARD, value: S.COINS_PER_REWARD - p.toNext, 'aria-label': 'Coins towards the next reward' }),
+      h('small', `${coins(p.toNext)} to go until your next £${S.REWARD_POUNDS}`)));
+}
+// Every phrase in the topic, one try each, all marked by the app. All right wins a coin.
+function runChallenge(u) {
+  const qs = shuffle(u.phrases).map((p) => ({ p, kind: shuffle(['read', 'pick'])[0] })); // no word-order questions: some sentences have more than one right order
+  const right = [], wrong = [];
+  const next = (ok) => { (ok ? right : wrong).push(qs[right.length + wrong.length].p); draw(); };
+  const back = () => topic(u.id);
+  function draw() {
+    const n = right.length + wrong.length;
+    if (n === qs.length) return finish();
+    show(h('header.top.session', h('button.back', { onclick: back }, 'Close'), h('progress', { max: qs.length, value: n, 'aria-label': 'Challenge progress' })),
+      h('.page.narrow.step', STEPS[qs[n].kind](qs[n].p, next)));
+  }
+  function finish() {
+    // Only phrases already met in a lesson count as practice, so lessons still introduce the rest.
+    for (const p of right) if (S.strength(p.id)) S.grade(p.id, true);
+    for (const p of wrong) if (S.strength(p.id)) S.grade(p.id, false);
+    const won = !wrong.length && S.awardCoin(u.id), purse = S.myPurse();
+    const reward = won && purse.coins % S.COINS_PER_REWARD === 0;
+    show(h('.page.narrow.step',
+      won && h('i.coin.won', { 'aria-hidden': 'true' }),
+      h('h1', reward ? `${coins(purse.coins)}! That’s another £${S.REWARD_POUNDS}.` : won ? 'All correct. You win a coin!' : wrong.length ? `${right.length} of ${qs.length} right` : 'All correct again!'),
+      h('p.sub', won ? `You have ${coins(purse.coins)} and £${purse.pounds} earned.` : wrong.length ? 'You need every one right to win the coin. Look these over, then try again.' : 'You already have today’s coin for this topic.'),
+      wrong.length > 0 && h('ul.phrases', wrong.map((p) => h('li', h('div', gujarati(p), h('span.en', p.en))))),
+      h('.pair', wrong.length > 0 && h('button.secondary', { onclick: () => runChallenge(u) }, 'Try again'), h('button.primary', { onclick: back }, 'Finish'))));
+  }
+  draw();
+}
+
 // ---- learn ----
 function home() {
   if (!S.me()) return chooser();
@@ -312,6 +351,7 @@ function home() {
   page('learn',
     h('h1', `Kem chho, ${S.me().name}?`),
     h('p.sub', days ? `You’ve practised on ${days} of the last 7 days.` : 'Pick a topic. A lesson takes about five minutes.'),
+    purseBar(),
     due.length > 0 && h('section.due',
       h('div', h('h2', 'Say these again'), h('p', due.length === 1 ? 'One phrase is ready to review.' : `${due.length} phrases are ready to review.`)),
       h('button.primary', { onclick: () => runReview(due.slice(0, 10)) }, 'Review')),
@@ -319,7 +359,7 @@ function home() {
     h('.topics', S.units().map((u) => {
       const known = u.phrases.filter((p) => S.strength(p.id)).length;
       return h('button.topic', { onclick: () => topic(u.id) },
-        dots(u), h('b', u.title), h('span', u.blurb), h('small', `${known} of ${u.phrases.length} learned`));
+        dots(u), h('b', u.title), h('span', u.blurb), h('small', `${known} of ${u.phrases.length} learned`, S.coinToday(u.id) && ', coin won today'));
     })));
   here = 'home';
 }
@@ -331,6 +371,10 @@ function topic(id) {
     h('button.back', { onclick: home }, '‹ Topics'),
     h('h1', u.title), h('p.sub', u.blurb),
     h('button.primary', { onclick: () => runLesson(u) }, fresh ? 'Start the next lesson' : 'Practise again'),
+    S.canEarn(u.id) && h('section.purse', h('i.coin', { 'aria-hidden': 'true' }), S.coinToday(u.id)
+      ? h('div', h('b', 'Coin won today'), h('small', 'You can win another one for this topic tomorrow.'))
+      : h('div', h('b', 'Win a coin'), h('small', `Get all ${u.phrases.length} questions right, one try each.`)),
+      !S.coinToday(u.id) && h('button.secondary', { onclick: () => runChallenge(u) }, 'Start')),
     h('ul.phrases', u.phrases.map((p) => h('li',
       h('div', gujarati(p), h('span.en', p.en)),
       A.sourceOf(p) !== 'none' && h('.acts', soundBtn('Listen', () => A.play(p), { aria: `Listen: ${p.en}` }))))));
@@ -381,20 +425,20 @@ function runSteps(steps, exit) {
   draw();
 }
 
-function choices(p, next, prompt) {
+function choices(p, next, prompt, label = (q) => q.en) {
   const unit = S.units().find((u) => u.id === p.unit);
   const pool = [...shuffle(unit.phrases), ...shuffle(S.allPhrases())];
-  const opts = [p.en];
-  for (const q of pool) if (opts.length < 4 && !opts.includes(q.en)) opts.push(q.en);
+  const answer = label(p), opts = [answer];
+  for (const q of pool) if (opts.length < 4 && q.en !== p.en && !opts.includes(label(q))) opts.push(label(q));
   const foot = h('.foot', { role: 'status' });
-  const btns = shuffle(opts).map((en) => {
+  const btns = shuffle(opts).map((text) => {
     const b = h('button.option', { onclick: () => {
-      const ok = en === p.en;
-      btns.forEach((x) => { x.disabled = true; if (x.textContent === p.en) x.classList.add('right'); });
+      const ok = text === answer;
+      btns.forEach((x) => { x.disabled = true; if (x.textContent === answer) x.classList.add('right'); });
       if (!ok) b.classList.add('wrong');
       foot.append(h('p', ok ? 'Yes, that’s it.' : 'Not quite. The right one is marked.'), gujarati(p),
         h('button.primary', { onclick: () => next(ok) }, 'Continue'));
-    } }, en);
+    } }, text);
     return b;
   });
   return [prompt, h('.stack', btns), foot];
@@ -408,6 +452,8 @@ const STEPS = {
 
   hear: (p, next) => choices(p, next, [h('p.kicker', 'What did you hear?'), listen(p)]),
   read: (p, next) => choices(p, next, [h('p.kicker', 'What does this mean?'), gujarati(p, true)]),
+
+  pick: (p, next) => choices(p, next, [h('p.kicker', 'How do you say this?'), h('p.meaning.big', p.en)], (q) => (S.show() === 'script' && q.gu ? q.gu : q.ro)),
 
   build: (p, next) => {
     const answer = words(p), picked = [];

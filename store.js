@@ -146,6 +146,22 @@ export const due = () => allPhrases()
   .filter((p) => me()?.seen[p.id] && me().seen[p.id].due <= Date.now())
   .sort((a, b) => me().seen[a.id].due - me().seen[b.id].due);
 
+// ---- reward coins ----
+// One coin for getting every question in a topic's challenge right, once per topic per day.
+// Coins are kept as "date:topic", so the same coin won on two devices only counts once.
+export const COINS_PER_REWARD = 50, REWARD_POUNDS = 5;
+const purse = (n) => ({ coins: n, pounds: Math.floor(n / COINS_PER_REWARD) * REWARD_POUNDS, toNext: COINS_PER_REWARD - (n % COINS_PER_REWARD) });
+export const myPurse = () => purse(me() ? totals(me()).coins.length : 0);
+// The family's own phrases don't earn coins: a child could add one easy phrase and win every day.
+export const canEarn = (unitId) => unitId !== 'ours';
+export const coinToday = (unitId) => Boolean(me()) && totals(me()).coins.includes(`${today()}:${unitId}`);
+export function awardCoin(unitId) {
+  const p = me();
+  if (!p || !canEarn(unitId) || coinToday(unitId)) return false;
+  (p.coins ||= []).push(`${today()}:${unitId}`); touch(p);
+  return true;
+}
+
 export function finishConvo(id) {
   const p = me(); if (!p) return;
   (p.convos ||= {})[id] = (p.convos[id] || 0) + 1; touch(p);
@@ -174,6 +190,7 @@ function buildReport(person) {
   const ok = sum('ok'), tried = ok + sum('miss');
   return {
     name: p.name,
+    ...purse(p.coins.length),
     total: all.length,
     learned: all.filter((x) => box(x) > 0).length,
     sticking: all.filter((x) => box(x) >= 3).length,
@@ -205,7 +222,7 @@ export function setLink(id, got) {
   p.rev = (p.rev || 0) + 1; p.pushed = null; save();
 }
 // This device's own share. Counts from other devices stay in `remote`, so nothing is counted twice.
-export const docOf = (p) => ({ seen: p.seen, days: p.days, daily: p.daily || {}, convos: p.convos || {} });
+export const docOf = (p) => ({ seen: p.seen, days: p.days, daily: p.daily || {}, convos: p.convos || {}, coins: p.coins || [] });
 export function takeDocs(p, docs) {
   const before = JSON.stringify([p.seen, p.remote || []]);
   for (const d of docs) {
@@ -216,19 +233,19 @@ export function takeDocs(p, docs) {
       if (!mine || newer > 0) p.seen[id] = { ...theirs };
     }
   }
-  p.remote = docs.map(({ days = [], daily = {}, convos = {} }) => ({ days, daily, convos }));
+  p.remote = docs.map(({ days = [], daily = {}, convos = {}, coins = [] }) => ({ days, daily, convos, coins }));
   const isNew = JSON.stringify([p.seen, p.remote]) !== before;
   if (isNew) save();
   return isNew;
 }
 function totals(p) {
-  const all = [{ days: p.days, daily: p.daily || {}, convos: p.convos || {} }, ...(p.remote || [])];
+  const all = [{ days: p.days, daily: p.daily || {}, convos: p.convos || {}, coins: p.coins }, ...(p.remote || [])];
   const daily = {}, convos = {};
   for (const s of all) {
     for (const [d, v] of Object.entries(s.daily)) { const t = (daily[d] ||= { ok: 0, miss: 0 }); t.ok += v.ok || 0; t.miss += v.miss || 0; }
     for (const [c, n] of Object.entries(s.convos)) convos[c] = (convos[c] || 0) + n;
   }
-  return { days: [...new Set(all.flatMap((s) => s.days))], daily, convos };
+  return { days: [...new Set(all.flatMap((s) => s.days))], daily, convos, coins: [...new Set(all.flatMap((s) => s.coins || []))] };
 }
 export function takePhrases(rows) {
   let isNew = false;
