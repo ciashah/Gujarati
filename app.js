@@ -1,0 +1,395 @@
+import { CONVOS } from './content.js';
+import * as S from './store.js';
+import * as A from './audio.js';
+
+const root = document.getElementById('app');
+
+// ---- tiny DOM helper: h('button.primary', {onclick}, 'text', child) ----
+function h(tag, props, ...kids) {
+  const [name, ...cls] = tag.split('.');
+  const el = document.createElement(name || 'div');
+  if (cls.length) el.className = cls.join(' ');
+  if (props instanceof Node || typeof props !== 'object' || props === null || Array.isArray(props)) { kids.unshift(props); props = {}; }
+  for (const [k, v] of Object.entries(props)) {
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (v === true) el.setAttribute(k, '');
+    else if (v !== false && v != null) el.setAttribute(k, v);
+  }
+  el.append(...kids.flat(3).filter((x) => x != null && x !== false));
+  return el;
+}
+function show(...els) {
+  A.cancelRecording(); A.stop();
+  root.replaceChildren(...els.filter(Boolean));
+  window.scrollTo(0, 0);
+}
+const shuffle = (a) => {
+  const b = [...a];
+  for (let i = b.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [b[i], b[j]] = [b[j], b[i]]; }
+  return b;
+};
+
+// ---- shared pieces ----
+function gujarati(line, big) {
+  const mode = line.gu ? S.show() : 'roman';
+  return h(big ? '.guj.big' : '.guj',
+    mode !== 'roman' && h('span.script', { lang: 'gu' }, line.gu),
+    mode !== 'script' && h(mode === 'roman' ? 'span.roman.lead' : 'span.roman', line.ro));
+}
+function listen(line) {
+  const src = A.sourceOf(line);
+  if (src === 'none') return h('p.note', 'No voice for this one yet. Record it under Voices.');
+  return h('.listen',
+    h('button.sound', { onclick: () => A.play(line) }, 'Listen'),
+    h('button.sound.quiet', { onclick: () => A.play(line, true) }, 'Slowly'),
+    src === 'hindi' && h('span.note', 'Approximate computer voice'));
+}
+// Record yourself, then play it back against the model.
+function trySaying(line) {
+  if (!A.canRecord()) return h('p.note', 'Say it out loud.');
+  const box = h('.try');
+  let rec = null, url = null, busy = false;
+  const btn = h('button.mic', { onclick: toggle }, 'Record yourself');
+  const extra = h('.listen');
+  const msg = h('p.note', { role: 'status' });
+  async function toggle() {
+    if (busy) return;
+    busy = true; msg.textContent = '';
+    try {
+      if (!rec) {
+        rec = await A.startRecording();
+        btn.textContent = 'Stop'; btn.classList.add('live');
+      } else {
+        const blob = await rec.stop(); rec = null;
+        btn.textContent = 'Record again'; btn.classList.remove('live');
+        if (url) URL.revokeObjectURL(url);
+        url = URL.createObjectURL(blob);
+        extra.replaceChildren(h('button.sound', { onclick: () => A.playUrl(url) }, 'Hear yourself'));
+        A.playUrl(url);
+      }
+    } catch (e) {
+      rec = null;
+      if (e.name !== 'AbortError') msg.textContent = 'The microphone is off for this app. You can still say it out loud.';
+    }
+    busy = false;
+  }
+  box.append(btn, extra, msg);
+  return box;
+}
+// Bandhani dots: one per phrase, filling in as it sticks.
+const dots = (u) => h('.dots', { 'aria-hidden': 'true' }, u.phrases.map((p) => h('i', { 'data-s': S.strength(p.id) })));
+
+function page(tab, ...body) {
+  const item = (id, label, go) => h('button', { onclick: go, 'aria-current': tab === id ? 'page' : null }, label);
+  show(
+    h('header.top', h('b.brand', 'Bolo'),
+      h('button.who', { onclick: settings }, S.me()?.name || 'Settings')),
+    h('.page', body),
+    h('nav.tabs', item('learn', 'Learn', home), item('talk', 'Talk', talk), item('voices', 'Voices', () => voices())));
+}
+
+// ---- who's practising ----
+function chooser() {
+  const input = h('input', { id: 'name', autocomplete: 'off', maxlength: '20', placeholder: 'First name' });
+  show(h('.page.narrow.welcome',
+    h('h1', 'Who’s practising?'),
+    h('.stack', S.profiles().map((p) => h('button.row', { onclick: () => { S.selectProfile(p.id); home(); } }, h('b', p.name)))),
+    h('form', { onsubmit: (e) => { e.preventDefault(); const n = input.value.trim(); if (n) { S.addProfile(n); home(); } else input.focus(); } },
+      h('label', { for: 'name' }, S.profiles().length ? 'Add someone else' : 'Your name'),
+      h('.inline', input, h('button.primary', 'Start')))));
+}
+
+// ---- learn ----
+function home() {
+  if (!S.me()) return chooser();
+  const due = S.due(), days = S.daysThisWeek();
+  page('learn',
+    h('h1', `Kem chho, ${S.me().name}?`),
+    h('p.sub', days ? `You’ve practised on ${days} of the last 7 days.` : 'Pick a topic. A lesson takes about five minutes.'),
+    due.length > 0 && h('section.due',
+      h('div', h('h2', 'Say these again'), h('p', due.length === 1 ? 'One phrase is ready to review.' : `${due.length} phrases are ready to review.`)),
+      h('button.primary', { onclick: () => runReview(due.slice(0, 10)) }, 'Review')),
+    h('h2', 'Topics'),
+    h('.topics', S.units().map((u) => {
+      const known = u.phrases.filter((p) => S.strength(p.id)).length;
+      return h('button.topic', { onclick: () => topic(u.id) },
+        dots(u), h('b', u.title), h('span', u.blurb), h('small', `${known} of ${u.phrases.length} learned`));
+    })));
+}
+function topic(id) {
+  const u = S.units().find((x) => x.id === id);
+  if (!u) return home();
+  const fresh = u.phrases.some((p) => !S.strength(p.id));
+  page('learn',
+    h('button.back', { onclick: home }, '‹ Topics'),
+    h('h1', u.title), h('p.sub', u.blurb),
+    h('button.primary', { onclick: () => runLesson(u) }, fresh ? 'Start the next lesson' : 'Practise again'),
+    h('ul.phrases', u.phrases.map((p) => h('li',
+      h('div', gujarati(p), h('span.en', p.en)),
+      A.sourceOf(p) !== 'none' && h('button.sound', { onclick: () => A.play(p), 'aria-label': `Listen: ${p.en}` }, 'Listen')))));
+}
+
+// ---- session runner: a queue of steps; a missed step comes back at the end ----
+const words = (p) => (S.show() === 'script' && p.gu ? p.gu : p.ro).replace(/[?!.,]/g, '').split(/\s+/).filter((w) => w && w !== '…');
+
+function runLesson(u) {
+  const ps = S.lessonPhrases(u.id);
+  const steps = [];
+  for (const p of ps) steps.push({ kind: 'meet', p });
+  for (const p of shuffle(ps)) steps.push({ kind: A.sourceOf(p) !== 'none' ? 'hear' : 'read', p });
+  for (const p of shuffle(ps)) if (words(p).length >= 3) steps.push({ kind: 'build', p });
+  for (const p of shuffle(ps)) steps.push({ kind: 'say', p });
+  runSteps(steps, () => topic(u.id));
+}
+const runReview = (ps) => runSteps(shuffle(ps).map((p) => ({ kind: 'say', p })), home);
+
+function runSteps(steps, exit) {
+  const queue = [...steps], missed = new Set(), used = new Set(steps.map((s) => s.p.id));
+  let done = 0;
+  const next = (ok = true) => {
+    const s = queue.shift();
+    if (ok) done++;
+    else { missed.add(s.p.id); queue.push(s); }
+    draw();
+  };
+  function draw() {
+    if (!queue.length) return finish();
+    const s = queue[0];
+    show(
+      h('header.top.session',
+        h('button.back', { onclick: exit }, 'Close'),
+        h('progress', { max: steps.length, value: done, 'aria-label': 'Lesson progress' })),
+      h('.page.narrow.step', STEPS[s.kind](s.p, next)));
+    if (s.kind === 'meet' || s.kind === 'hear') A.play(s.p);
+  }
+  function finish() {
+    used.forEach((id) => S.grade(id, !missed.has(id)));
+    const list = [...used].map(S.phrase).filter(Boolean);
+    show(h('.page.narrow.step',
+      h('h1', 'Done. Saras!'),
+      h('p.sub', missed.size ? 'The marked ones will come back for review soon.' : 'Now try one on someone at home today.'),
+      h('ul.phrases', list.map((p) => h('li', h('div', gujarati(p), h('span.en', p.en)), missed.has(p.id) && h('span.tag', 'Review')))),
+      h('button.primary', { onclick: exit }, 'Finish')));
+  }
+  draw();
+}
+
+function choices(p, next, prompt) {
+  const unit = S.units().find((u) => u.id === p.unit);
+  const pool = [...shuffle(unit.phrases), ...shuffle(S.allPhrases())];
+  const opts = [p.en];
+  for (const q of pool) if (opts.length < 4 && !opts.includes(q.en)) opts.push(q.en);
+  const foot = h('.foot', { role: 'status' });
+  const btns = shuffle(opts).map((en) => {
+    const b = h('button.option', { onclick: () => {
+      const ok = en === p.en;
+      btns.forEach((x) => { x.disabled = true; if (x.textContent === p.en) x.classList.add('right'); });
+      if (!ok) b.classList.add('wrong');
+      foot.append(h('p', ok ? 'Yes, that’s it.' : 'Not quite. The right one is marked.'), gujarati(p),
+        h('button.primary', { onclick: () => next(ok) }, 'Continue'));
+    } }, en);
+    return b;
+  });
+  return [prompt, h('.stack', btns), foot];
+}
+
+const STEPS = {
+  meet: (p, next) => [
+    h('p.kicker', 'New phrase'), gujarati(p, true), h('p.meaning', p.en), listen(p),
+    p.tip && h('p.tip', p.tip), trySaying(p),
+    h('button.primary', { onclick: () => next() }, 'Continue')],
+
+  hear: (p, next) => choices(p, next, [h('p.kicker', 'What did you hear?'), listen(p)]),
+  read: (p, next) => choices(p, next, [h('p.kicker', 'What does this mean?'), gujarati(p, true)]),
+
+  build: (p, next) => {
+    const answer = words(p), picked = [];
+    const tiles = shuffle(answer.map((w, i) => ({ w, i })));
+    const line = h('.line', { 'aria-label': 'Your sentence', 'aria-live': 'polite' }), bank = h('.bank'), foot = h('.foot', { role: 'status' });
+    const tile = (t, on) => h('button.tile', { onclick: on }, t.w);
+    function draw() {
+      line.replaceChildren(...picked.map((t) => tile(t, () => { picked.splice(picked.indexOf(t), 1); draw(); })));
+      bank.replaceChildren(...tiles.filter((t) => !picked.includes(t)).map((t) => tile(t, () => { picked.push(t); draw(); })));
+      foot.replaceChildren(h('button.primary', { onclick: check, disabled: picked.length < answer.length }, 'Check'));
+    }
+    function check() {
+      const ok = picked.every((t, i) => t.w === answer[i]);
+      line.classList.add(ok ? 'right' : 'wrong');
+      line.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+      foot.replaceChildren(h('p', ok ? 'Yes, that’s it.' : 'Close. It goes like this:'), gujarati(p),
+        h('button.primary', { onclick: () => next(ok) }, 'Continue'));
+      A.play(p);
+    }
+    draw();
+    return [h('p.kicker', 'Put it in order'), h('p.meaning.big', p.en), line, bank, foot];
+  },
+
+  say: (p, next) => [h('p.kicker', 'Say it in Gujarati'), h('p.meaning.big', p.en), recall(p, next)],
+};
+
+// Say it from memory first, then check, then judge yourself.
+function recall(p, next) {
+  const box = h('.recall');
+  const hint = h('button.sound.quiet', { onclick: () => { hint.replaceWith(h('p.hint', `Starts with “${words(p)[0]}”`)); } }, 'Hint');
+  const answer = h('.answer', h('button.primary', { onclick: () => {
+    answer.replaceChildren(gujarati(p, true), listen(p),
+      h('p.note', 'How did you do?'),
+      h('.pair', h('button.secondary', { onclick: () => next(false) }, 'Not yet'), h('button.primary', { onclick: () => next(true) }, 'I said it')));
+    if (hint.isConnected) hint.remove();
+    A.play(p);
+  } }, 'Check the answer'));
+  box.append(trySaying(p), hint, answer);
+  return box;
+}
+
+// ---- talk ----
+function talk() {
+  if (!S.me()) return chooser();
+  page('talk', h('h1', 'Conversations'), h('p.sub', 'Hear their side, then answer out loud. No multiple choice.'),
+    h('.stack', CONVOS.map((c) => {
+      const known = c.turns.filter((t) => S.strength(t.you)).length;
+      return h('button.row', { onclick: () => runConvo(c) }, h('b', c.title), h('span', c.setting),
+        h('small', known === c.turns.length ? 'You know every line' : `You know ${known} of ${c.turns.length} lines`));
+    })));
+}
+function runConvo(c) {
+  let i = 0;
+  const log = [];
+  const bubble = (line, mine) => h(mine ? '.bubble.mine' : '.bubble', h('small', mine ? S.me().name : c.who), gujarati(line), h('span.en', line.en));
+  function draw() {
+    const head = h('header.top.session', h('button.back', { onclick: talk }, 'Close'), h('progress', { max: c.turns.length, value: i, 'aria-label': 'Conversation progress' }));
+    if (i === c.turns.length) {
+      return show(head, h('.page.narrow.step', h('h1', 'That was a whole conversation.'), h('.log', log.map(([l, m]) => bubble(l, m))),
+        h('.pair', h('button.secondary', { onclick: () => runConvo(c) }, 'Go again'), h('button.primary', { onclick: talk }, 'Finish'))));
+    }
+    const t = c.turns[i], p = S.phrase(t.you);
+    const meaning = h('button.sound.quiet', { onclick: () => meaning.replaceWith(h('span.en', t.them.en)) }, 'What does that mean?');
+    const now = h('.bubble', h('small', c.who), gujarati(t.them), listen(t.them), meaning);
+    show(head, h('.page.narrow.step',
+      i === 0 && h('p.sub', c.setting),
+      h('.log', log.map(([l, m]) => bubble(l, m)), now),
+      h('.yours', h('p.kicker', 'Your turn'), h('p.meaning.big', t.cue),
+        recall(p, (ok) => { S.grade(p.id, ok); log.push([t.them, false], [p, true]); i++; draw(); }))));
+    A.play(t.them);
+    if (i) now.scrollIntoView({ block: 'start' });
+  }
+  draw();
+}
+
+// ---- voices: family recording studio ----
+function voices(openTitle) {
+  const groups = S.recordable();
+  const all = groups.flatMap((g) => g.lines), count = () => all.filter((l) => A.hasClip(l.id)).length;
+  const kind = A.voiceKind();
+  const tally = h('p.sub'), upd = () => { tally.textContent = `${count()} of ${all.length} lines recorded.`; };
+  upd();
+  const status = h('p.note', { role: 'status' });
+  const file = h('input', { type: 'file', accept: '.json,application/json', hidden: true, onchange: () => restore(file.files[0], status) });
+  page('voices',
+    h('h1', 'Family voices'), tally,
+    h('p', 'Hand the iPad to someone who speaks Gujarati. Their recordings replace the computer voice everywhere.'),
+    kind === 'hindi' && h('p.tip', 'This device has no Gujarati voice, so a Hindi one reads the lines for now. The words are right but the accent isn’t.'),
+    kind === 'none' && h('p.tip', 'This device has no Gujarati or Hindi voice, so unrecorded lines are silent.'),
+    !A.canRecord() && h('p.tip', 'Recording needs a secure (https) address. It won’t work from this one.'),
+    groups.map((g) => {
+      const n = h('small');
+      const recount = () => { n.textContent = `${g.lines.filter((l) => A.hasClip(l.id)).length}/${g.lines.length}`; upd(); };
+      recount();
+      return h('details', { open: g.title === openTitle }, h('summary', h('b', g.title), n),
+        h('ul.phrases', g.lines.map((l) => studioRow(l, recount, g.custom))));
+    }),
+    h('section', h('h2', 'Add your own phrase'), addForm()),
+    h('section', h('h2', 'Move to another device'),
+      h('p', 'Save the recordings and your own phrases to a file, send it to the other iPad or iPhone, and load it there.'),
+      h('.pair', h('button.secondary', { onclick: () => backup(status) }, 'Save file'), h('button.secondary', { onclick: () => file.click() }, 'Load file')),
+      file, status));
+}
+function studioRow(line, changed, custom) {
+  let rec = null, busy = false;
+  const li = h('li'), msg = h('p.note', { role: 'status' });
+  async function toggle(e) {
+    if (busy) return;
+    const btn = e.currentTarget;
+    busy = true; msg.textContent = '';
+    try {
+      if (!rec) {
+        rec = await A.startRecording();
+        btn.textContent = 'Stop'; btn.classList.add('live');
+        msg.textContent = 'Recording…';
+      } else {
+        const blob = await rec.stop(); rec = null; msg.textContent = '';
+        if (!blob.size) throw new Error('empty');
+        await A.saveClip(line.id, blob);
+        changed(); draw(); A.play(line);
+      }
+    } catch (err) {
+      rec = null; draw();
+      if (err.name === 'NotAllowedError') msg.textContent = 'Allow the microphone for this site, then try again.';
+      else if (err.name !== 'AbortError') msg.textContent = 'That didn’t save. Try again.';
+    }
+    busy = false;
+  }
+  function draw() {
+    const has = A.hasClip(line.id);
+    li.replaceChildren(
+      h('div', gujarati(line), h('span.en', line.en), msg),
+      h('.acts',
+        has && h('button.sound', { onclick: () => A.play(line) }, 'Play'),
+        A.canRecord() && h('button.mic.small', { onclick: toggle }, has ? 'Redo' : 'Record'),
+        has && h('button.sound.quiet', { onclick: async () => {
+          if (confirm(`Delete the recording of “${line.ro}”?`)) { await A.deleteClip(line.id); changed(); draw(); }
+        } }, 'Delete'),
+        custom && h('button.sound.quiet', { onclick: async () => {
+          if (confirm(`Remove “${line.ro}” and its recording?`)) { await A.deleteClip(line.id); S.removeCustom(line.id); voices('Our family’s phrases'); }
+        } }, 'Remove phrase')));
+  }
+  draw();
+  return li;
+}
+function addForm() {
+  const f = (id, label, req, ph) => [h('label', { for: id }, label), h('input', { id, name: id, required: req, placeholder: ph, maxlength: '120', autocomplete: 'off' })];
+  return h('form', { onsubmit: (e) => {
+    e.preventDefault();
+    const d = new FormData(e.target), get = (k) => d.get(k).trim();
+    if (!get('ro') || !get('en')) return;
+    S.addCustom({ id: `my-${S.uid()}`, ro: get('ro'), en: get('en'), gu: get('gu') });
+    voices('Our family’s phrases');
+  } },
+  f('ro', 'How it sounds', true, 'Jaldi karo!'), f('en', 'What it means', true, 'Hurry up!'),
+  f('gu', 'Gujarati script (optional)', false, 'જલ્દી કરો!'), h('button.primary', 'Add phrase'));
+}
+async function backup(status) {
+  const data = JSON.stringify({ app: 'bolo', version: 1, custom: S.customPhrases(), clips: await A.exportClips() });
+  const file = new File([data], 'bolo-voices.json', { type: 'application/json' });
+  const url = URL.createObjectURL(file);
+  h('a', { href: url, download: file.name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  status.textContent = 'File saved. It contains your family’s voices, so share it only with people you trust.';
+}
+async function restore(file, status) {
+  if (!file) return;
+  try {
+    const d = JSON.parse(await file.text());
+    if (d.app !== 'bolo') throw new Error('wrong file');
+    S.mergeCustom(Array.isArray(d.custom) ? d.custom : []);
+    const n = await A.importClips(d.clips);
+    voices();
+    alert(`Loaded ${n} recording${n === 1 ? '' : 's'}.`);
+  } catch { status.textContent = 'That file couldn’t be loaded. Choose a bolo-voices.json file saved from this app.'; }
+}
+
+// ---- settings ----
+function settings() {
+  const me = S.me();
+  if (!me) return chooser();
+  const opt = (v, label) => h('label.radio', h('input', { type: 'radio', name: 'show', checked: S.show() === v, onchange: () => S.setShow(v) }), label);
+  page('', h('h1', me.name),
+    h('fieldset', h('legend', 'Show Gujarati as'), opt('both', 'Script and pronunciation'), opt('roman', 'Pronunciation only'), opt('script', 'Script only')),
+    h('.stack.gap', h('button.secondary', { onclick: chooser }, 'Switch person'),
+      h('button.sound.quiet', { onclick: () => { if (confirm(`Remove ${me.name} and all their progress? This can’t be undone.`)) { S.removeProfile(me.id); chooser(); } } }, `Remove ${me.name}`)));
+}
+
+// ---- start ----
+try { await A.openAudio(); } catch (e) { console.warn('Recordings unavailable', e); }
+home();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch((e) => console.warn('Offline mode unavailable', e));
