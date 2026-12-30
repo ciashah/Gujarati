@@ -5,11 +5,14 @@ const KEY = 'gujarati-v1';
 const DAY = 86400000;
 const GAPS = [0, 1, 3, 7, 14, 30]; // days until next review, by strength 0-5
 
-const blank = { profiles: [], parent: null, show: 'both', custom: [] };
+const blank = { profiles: [], parent: null, show: 'both', custom: [], clips: {} };
 let state = blank;
 try { state = { ...blank, ...JSON.parse(localStorage.getItem(KEY) || '{}') }; } catch { /* start fresh */ }
 
 const save = () => localStorage.setItem(KEY, JSON.stringify(state));
+export const persist = save;
+let changed = () => {};
+export const onChange = (fn) => { changed = fn; };
 export const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
 // ---- who is signed in ----
@@ -86,27 +89,28 @@ export const show = () => state.show;
 export function setShow(v) { state.show = v; save(); }
 
 export function units() {
-  if (!state.custom.length) return UNITS;
+  const ours = customPhrases();
+  if (!ours.length) return UNITS;
   return [...UNITS, {
     id: 'ours', title: 'Our family’s phrases', blurb: 'The things only we say',
-    phrases: state.custom.map((c) => ({ ...c, unit: 'ours' })),
+    phrases: ours.map(({ id, gu, ro, en }) => ({ id, gu, ro, en, unit: 'ours' })),
   }];
 }
-export const customPhrases = () => state.custom;
-export function addCustom(p) { state.custom.push(p); save(); }
+export const customPhrases = () => state.custom.filter((c) => !c.deleted);
+export function addCustom(p) { state.custom.push({ ...p, at: Date.now(), dirty: true }); save(); changed(); }
 export function removeCustom(id) {
-  state.custom = state.custom.filter((c) => c.id !== id);
-  state.profiles.forEach((p) => delete p.seen[id]);
-  save();
+  const c = state.custom.find((x) => x.id === id);
+  if (c) Object.assign(c, { deleted: true, at: Date.now(), dirty: true }); // kept as a marker so other devices remove it too
+  save(); changed();
 }
 export function mergeCustom(list) {
   for (const c of list) {
     if (!c || typeof c.id !== 'string' || typeof c.ro !== 'string' || typeof c.en !== 'string') continue;
     if (!state.custom.some((x) => x.id === c.id)) {
-      state.custom.push({ id: c.id, gu: String(c.gu || ''), ro: c.ro, en: c.en });
+      state.custom.push({ id: c.id, gu: String(c.gu || ''), ro: c.ro, en: c.en, at: 1, dirty: true });
     }
   }
-  save();
+  save(); changed();
 }
 
 export const allPhrases = () => units().flatMap((u) => u.phrases);
@@ -126,17 +130,17 @@ export function grade(id, ok) {
   else if (!old || old.due <= Date.now()) box = Math.min(5, box + 1);
   else { markDay(p); return; }
   const start = new Date(); start.setHours(0, 0, 0, 0);
-  p.seen[id] = { box, missed, due: ok ? start.getTime() + GAPS[box] * DAY : Date.now() };
+  p.seen[id] = { box, missed, at: Date.now(), due: ok ? start.getTime() + GAPS[box] * DAY : Date.now() };
   markDay(p);
 }
 function markDay(p) {
   const t = today();
   if (!p.days.includes(t)) p.days.push(t);
-  save();
+  touch(p);
 }
 export const daysThisWeek = () => {
   const cut = new Date(Date.now() - 6 * DAY).toLocaleDateString('en-CA');
-  return (me()?.days || []).filter((d) => d >= cut).length;
+  return me() ? totals(me()).days.filter((d) => d >= cut).length : 0;
 };
 export const due = () => allPhrases()
   .filter((p) => me()?.seen[p.id] && me().seen[p.id].due <= Date.now())
@@ -144,13 +148,22 @@ export const due = () => allPhrases()
 
 export function finishConvo(id) {
   const p = me(); if (!p) return;
-  (p.convos ||= {})[id] = (p.convos[id] || 0) + 1; save();
+  (p.convos ||= {})[id] = (p.convos[id] || 0) + 1; touch(p);
 }
 
 // Everything a progress report shows. Only for the signed-in person, or a parent.
 export function report(id) {
   const p = id === current || parentOpen ? byId(id) : null;
-  if (!p) return null;
+  return p && buildReport(p);
+}
+export function reportFrom(name, docs) {
+  if (!parentOpen) return null;
+  const p = { name, seen: {}, days: [], remote: [] };
+  takeDocs(p, docs);
+  return buildReport(p);
+}
+function buildReport(person) {
+  const p = { ...person, ...totals(person) };
   const all = allPhrases(), box = (x) => p.seen[x.id]?.box || 0;
   const dates = (n) => Array.from({ length: n }, (_, i) => {
     const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() - (n - 1 - i)); return d;
@@ -174,6 +187,67 @@ export function report(id) {
     convos: CONVOS.map((c) => ({ title: c.title, times: p.convos?.[c.id] || 0 })),
   };
 }
+
+// ---- syncing: what goes up, and how other devices' copies are combined ----
+function touch(p) { p.rev = (p.rev || 0) + 1; save(); changed(); }
+export const nameOf = (id) => byId(id)?.name;
+export const linkOf = (id) => byId(id)?.link || null;
+export const linked = () => state.profiles.filter((p) => p.link && !p.link.broken);
+export const profileForChild = (child) => state.profiles.find((p) => p.link?.childId === child.id)
+  || state.profiles.find((p) => (!p.link || p.link.broken) && p.name.toLowerCase() === child.name.toLowerCase()) || null;
+export function setLink(id, got) {
+  const p = byId(id);
+  if (!linked().length) { // first connection here: offer everything recorded so far
+    for (const c of state.custom) Object.assign(c, { at: c.at || 1, dirty: true });
+    for (const m of Object.values(state.clips)) m.dirty = true;
+  }
+  p.link = { childId: got.child.id, familyId: got.familyId, session: got.session };
+  p.rev = (p.rev || 0) + 1; p.pushed = null; save();
+}
+// This device's own share. Counts from other devices stay in `remote`, so nothing is counted twice.
+export const docOf = (p) => ({ seen: p.seen, days: p.days, daily: p.daily || {}, convos: p.convos || {} });
+export function takeDocs(p, docs) {
+  const before = JSON.stringify([p.seen, p.remote || []]);
+  for (const d of docs) {
+    for (const [id, theirs] of Object.entries(d.seen || {})) {
+      const mine = p.seen[id];
+      // Latest answer wins; for progress from before syncing (no time), keep the stronger.
+      const newer = (theirs.at || 0) - (mine?.at || 0) || (theirs.box - (mine?.box || 0));
+      if (!mine || newer > 0) p.seen[id] = { ...theirs };
+    }
+  }
+  p.remote = docs.map(({ days = [], daily = {}, convos = {} }) => ({ days, daily, convos }));
+  const isNew = JSON.stringify([p.seen, p.remote]) !== before;
+  if (isNew) save();
+  return isNew;
+}
+function totals(p) {
+  const all = [{ days: p.days, daily: p.daily || {}, convos: p.convos || {} }, ...(p.remote || [])];
+  const daily = {}, convos = {};
+  for (const s of all) {
+    for (const [d, v] of Object.entries(s.daily)) { const t = (daily[d] ||= { ok: 0, miss: 0 }); t.ok += v.ok || 0; t.miss += v.miss || 0; }
+    for (const [c, n] of Object.entries(s.convos)) convos[c] = (convos[c] || 0) + n;
+  }
+  return { days: [...new Set(all.flatMap((s) => s.days))], daily, convos };
+}
+export function takePhrases(rows) {
+  let isNew = false;
+  for (const r of rows) {
+    const mine = state.custom.find((c) => c.id === r.id);
+    if (mine && (mine.at || 1) >= r.at) { if (mine.at === r.at) mine.dirty = false; continue; }
+    const next = { ...r, dirty: false };
+    if (mine) Object.assign(mine, next); else state.custom.push(next);
+    isNew = true;
+  }
+  if (isNew) save();
+  return isNew;
+}
+export const dirtyPhrases = () => state.custom.filter((c) => c.dirty || !c.at).map((c) => ({ ...c, at: c.at ||= 1 }));
+export function cleanPhrases(sent) {
+  for (const s of sent) { const c = state.custom.find((x) => x.id === s.id); if (c && c.at === s.at) c.dirty = false; }
+  save();
+}
+export const clipMeta = () => state.clips;
 
 // Up to four new phrases; once a topic has none left, its weakest ones.
 export function lessonPhrases(unitId) {

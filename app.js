@@ -1,6 +1,7 @@
 import { CONVOS } from './content.js';
 import * as S from './store.js';
 import * as A from './audio.js';
+import * as Y from './sync.js';
 
 const root = document.getElementById('app');
 
@@ -18,7 +19,9 @@ function h(tag, props, ...kids) {
   el.append(...kids.flat(3).filter((x) => x != null && x !== false));
   return el;
 }
+let here = ''; // which screen may refresh itself when new data arrives
 function show(...els) {
+  here = '';
   A.cancelRecording(); A.stop();
   root.replaceChildren(...els.filter(Boolean));
   window.scrollTo(0, 0);
@@ -105,7 +108,7 @@ function page(tab, ...body) {
 
 // ---- who's practising ----
 function chooser() {
-  S.lock();
+  S.lock(); Y.leaveParent();
   const people = S.people(), msg = h('p.note', { role: 'alert' });
   const input = h('input', { id: 'name', autocomplete: 'off', maxlength: '20', placeholder: 'First name' });
   const enter = (p) => (p.hasPin
@@ -124,7 +127,33 @@ function chooser() {
     } },
       h('label', { for: 'name' }, people.length ? 'Add someone else' : 'Your name'),
       h('.inline', input, h('button.primary', 'Next')), msg),
-    h('button.sound.quiet.parents', { onclick: parentDoor }, 'For parents')));
+    h('.parents', h('button.sound.quiet', { onclick: codeScreen }, 'I have a code'), h('button.sound.quiet', { onclick: parentDoor }, 'For parents'))));
+}
+// Connect this device to a child who already practises on another one.
+function codeScreen() {
+  const input = h('input', { id: 'code', autocomplete: 'off', autocapitalize: 'characters', spellcheck: 'false', maxlength: '9', placeholder: 'ABCD EFGH' });
+  const form = asyncForm('Connect', async () => {
+    const got = await Y.redeem(input.value);
+    const old = S.profileForChild(got.child);
+    if (old) { S.setLink(old.id, got); Y.syncNow(); return chooser(); }
+    choosePin({ title: `Choose a PIN, ${got.child.name}`, back: chooser, help: 'This PIN is only for this device.', save: async (pin) => {
+      await S.addProfile(got.child.name, pin); S.setLink(S.me().id, got); home(); Y.syncNow();
+    } });
+  }, h('label', { for: 'code' }, 'Code'), input);
+  show(h('.page.narrow.welcome', h('button.back', { onclick: chooser }, '‹ Back'), h('h1', 'Connect this device'),
+    h('p.sub', 'A parent can make a code under For parents. It works once, for 15 minutes.'), form));
+  input.focus();
+}
+// A form whose button waits for the server and shows what went wrong.
+function asyncForm(label, run, ...fields) {
+  const msg = h('p.note.silent', { role: 'alert' }), btn = h('button.primary', label);
+  return h('form', { onsubmit: async (e) => {
+    e.preventDefault();
+    if (btn.disabled) return;
+    btn.disabled = true; msg.textContent = '';
+    try { await run(); } catch (err) { msg.textContent = err instanceof Y.Refused ? err.message : 'That didn’t work. Try again.'; if (!(err instanceof Y.Refused)) console.error(err); }
+    btn.disabled = false;
+  } }, ...fields, btn, msg);
 }
 // onPin returns a message when the PIN is refused, or moves to another screen.
 function pinScreen({ title, label, back, help, onPin }) {
@@ -172,13 +201,65 @@ function parents() {
       h('.acts', h('button.sound', { onclick: () => progress(p.id) }, 'Report'),
         p.hasPin && h('button.sound.quiet', { onclick: () => { if (confirm(`Reset ${p.name}’s PIN? They’ll choose a new one next time. Progress is kept.`)) { S.resetPin(p.id); parents(); } } }, 'Reset PIN'),
         h('button.sound.quiet', { onclick: () => { if (confirm(`Remove ${p.name} and all their progress? This can’t be undone.`)) { S.removeProfile(p.id); parents(); } } }, 'Remove')))))
-      : h('p.sub', 'Nobody has been added yet.')));
+      : h('p.sub', 'Nobody has been added yet.'), online()));
+}
+// Accounts that sync: sign-in, codes, reports from any device.
+function online() {
+  const box = h('section');
+  const go = async (fn, status) => {
+    status.textContent = 'Working…';
+    try { await fn(); } catch (e) { status.textContent = e instanceof Y.Refused ? e.message : 'That didn’t work. Try again.'; if (!(e instanceof Y.Refused)) console.error(e); if (!Y.parentEmail()) draw(); }
+  };
+  function signedOut() {
+    const email = h('input', { id: 'email', type: 'email', autocomplete: 'username', required: true });
+    const pass = h('input', { id: 'pass', type: 'password', autocomplete: 'current-password', required: true });
+    const stay = h('input', { type: 'checkbox', id: 'stay' });
+    box.replaceChildren(h('h2', 'Sync between devices'), h('p.sub', 'Sign in with your parent account to connect devices and see reports from anywhere.'),
+      asyncForm('Sign in', async () => { await Y.parentSignIn(email.value.trim(), pass.value, stay.checked); draw(); },
+        h('label', { for: 'email' }, 'Email'), email, h('label', { for: 'pass' }, 'Password'), pass,
+        h('label.radio', stay, 'Stay signed in (only on your own phone or computer)')));
+  }
+  async function draw() {
+    if (!Y.parentEmail()) return signedOut();
+    const status = h('p.note', { role: 'status' });
+    box.replaceChildren(h('h2', 'Sync between devices'), h('p.note', 'Loading…'));
+    let kids;
+    try { kids = await Y.children(); } catch (e) {
+      if (!Y.parentEmail()) return signedOut();
+      return box.replaceChildren(h('h2', 'Sync between devices'), h('p.note', e instanceof Y.Refused ? e.message : 'Couldn’t load.'), h('button.secondary', { onclick: draw }, 'Try again'));
+    }
+    const waiting = S.people().filter((p) => { const l = S.linkOf(p.id); return !l || l.broken; });
+    const match = (p) => kids.find((k) => k.name.toLowerCase() === p.name.toLowerCase());
+    box.replaceChildren(h('h2', 'Sync between devices'),
+      kids.length > 0 && h('ul.phrases', kids.map((k) => {
+        const code = h('.code');
+        return h('li', h('div', h('b', k.name), code), h('.acts',
+          h('button.sound', { onclick: () => go(async () => { const r = S.reportFrom(k.name, await Y.childDocs(k.id)); progress(null, r); }, status) }, 'Report, all devices'),
+          h('button.sound', { onclick: () => go(async () => { const c = await Y.newCode(k.id); code.replaceChildren(h('b.big', `${c.slice(0, 4)} ${c.slice(4)}`), h('p.note', 'On the other device, tap “I have a code”. It works once, for 15 minutes.')); status.textContent = ''; }, status) }, 'Get a code'),
+          h('button.sound.quiet', { onclick: () => { if (confirm(`Remove ${k.name}’s online progress? Their devices stop syncing but keep their own copy. This can’t be undone.`)) go(async () => { await Y.removeChild(k.id); await Y.syncNow(); parents(); }, status); } }, 'Remove online')));
+      })) || h('p.sub', 'Nobody is syncing yet.'),
+      h('.stack.gap', waiting.map((p) => h('button.secondary', { onclick: () => go(async () => { await Y.linkProfile(p.id, match(p)?.id); parents(); }, status) },
+        match(p) ? `Connect ${p.name} on this device` : `Turn on sync for ${p.name}`))),
+      status,
+      h('.listen.parents', h('span.note', `Signed in as ${Y.parentEmail()}`),
+        h('button.sound.quiet', { onclick: async () => { await Y.parentSignOut(); draw(); } }, 'Sign out'),
+        h('button.sound.quiet', { onclick: () => go(async () => { saveFile('bolo-online-data.json', await Y.downloadAll()); status.textContent = 'Saved.'; }, status) }, 'Download online data'),
+        h('button.sound.quiet', { onclick: () => { if (confirm('Delete all online data: every child’s online progress and all shared recordings? Devices keep their own copies but stop syncing. This can’t be undone.')) go(async () => { await Y.wipe(); await Y.syncNow(); parents(); }, status); } }, 'Delete all online data')));
+  }
+  draw();
+  return box;
+}
+function saveFile(name, data) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
+  h('a', { href: url, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 // ---- progress report ----
 const longDay = (d) => d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
-function progress(id) {
-  const parent = S.isParent(), r = S.report(id || S.me()?.id);
+function progress(id, ready) {
+  const parent = S.isParent(), r = ready || S.report(id || S.me()?.id);
+  const synced = ready || S.linkOf(id || S.me()?.id);
   if (!r) return chooser();
   const status = h('p.note', { role: 'status' });
   const stat = (n, label) => h('.stat', h('b', String(n)), h('span', label));
@@ -193,7 +274,7 @@ function progress(id) {
       h('progress', { max: t.total, value: t.learned, 'aria-label': `${t.title}: ${t.learned} of ${t.total} learned` })))),
     r.tricky.length > 0 && [h('h2', 'Worth practising together'), h('ul.phrases', r.tricky.map((p) => h('li', h('div', gujarati(p), h('span.en', p.en)))))],
     h('h2', 'Conversations'), h('ul.meters', r.convos.map((c) => h('li', h('div', h('b', c.title), h('small', c.times ? `Finished ${c.times === 1 ? 'once' : `${c.times} times`}` : 'Not finished yet'))))),
-    h('p.tip.after', 'Speaking is self-marked, so “right first time” is partly their own judgement. This covers practice on this device only.'),
+    h('p.tip.after', 'Speaking is self-marked, so “right first time” is partly their own judgement.', synced ? ' This covers every connected device that has synced.' : ' This covers practice on this device only.'),
     h('button.secondary', { onclick: () => shareReport(r, status) }, 'Share this report'), status];
   if (parent) show(h('.page', body)); else page('progress', body);
 }
@@ -240,6 +321,7 @@ function home() {
       return h('button.topic', { onclick: () => topic(u.id) },
         dots(u), h('b', u.title), h('span', u.blurb), h('small', `${known} of ${u.phrases.length} learned`));
     })));
+  here = 'home';
 }
 function topic(id) {
   const u = S.units().find((x) => x.id === id);
@@ -485,11 +567,7 @@ function addForm() {
   f('gu', 'Gujarati script (optional)', false, 'જલ્દી કરો!'), h('button.primary', 'Add phrase'));
 }
 async function backup(status) {
-  const data = JSON.stringify({ app: 'bolo', version: 1, custom: S.customPhrases(), clips: await A.exportClips() });
-  const file = new File([data], 'bolo-voices.json', { type: 'application/json' });
-  const url = URL.createObjectURL(file);
-  h('a', { href: url, download: file.name }).click();
-  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  saveFile('bolo-voices.json', { app: 'bolo', version: 1, custom: S.customPhrases(), clips: await A.exportClips() });
   status.textContent = 'File saved. It contains your family’s voices, so share it only with people you trust.';
 }
 async function restore(file, status) {
@@ -511,8 +589,15 @@ function settings() {
   const opt = (v, label) => h('label.radio', h('input', { type: 'radio', name: 'show', checked: S.show() === v, onchange: () => S.setShow(v) }), label);
   page('', h('button.back', { onclick: home }, '‹ Back to lessons'), h('h1', me.name),
     h('fieldset', h('legend', 'Show Gujarati as'), opt('both', 'Script and pronunciation'), opt('roman', 'Pronunciation only'), opt('script', 'Script only')),
+    h('p.note.after', syncLine(me)),
     h('.stack.gap', h('button.secondary', { onclick: changePin }, 'Change my PIN'),
       h('button.secondary', { onclick: chooser }, 'Lock and switch person')));
+}
+function syncLine(me) {
+  if (!me.link) return 'Progress is saved on this device only.';
+  if (me.link.broken) return 'This device is no longer connected. Progress is still saved here; a parent can reconnect it.';
+  const t = Y.lastSync();
+  return t ? `Synced with your other devices at ${t.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.` : 'Progress is saved here and will sync when you’re online.';
 }
 function changePin() {
   pinScreen({ title: 'Change your PIN', label: 'Current PIN', back: settings, onPin: async (old) => {
@@ -525,6 +610,8 @@ function changePin() {
 // ---- start ----
 try { await A.openAudio(); } catch (e) { console.warn('Recordings unavailable', e); }
 chooser();
+Y.onSynced(() => { if (here === 'home') home(); });
+Y.startSync();
 // Lock again when the app has been out of sight for a while.
 let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {

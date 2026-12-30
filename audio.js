@@ -22,16 +22,23 @@ function forget(id) {
   if (c) { URL.revokeObjectURL(c.url); clips.delete(id); }
 }
 export const hasClip = (id) => clips.has(id);
-export async function saveClip(id, blob) {
+export const clipIds = () => [...clips.keys()];
+export const blobOf = (id) => clips.get(id)?.blob || null;
+let clipChanged = () => {};
+export const onClipChange = (fn) => { clipChanged = fn; };
+export async function saveClip(id, blob, quiet = false) {
   if (!db) throw new Error('Storage is not available');
   const bytes = await blob.arrayBuffer();
   await wrap(table('readwrite').put({ bytes, type: blob.type }, id));
   remember(id, blob);
+  if (!quiet) clipChanged(id);
   navigator.storage?.persist?.();
 }
-export async function deleteClip(id) {
+export async function deleteClip(id, quiet = false) {
+  const had = clips.has(id);
   if (db) await wrap(table('readwrite').delete(id));
   forget(id);
+  if (had && !quiet) clipChanged(id);
 }
 
 // ---- computer voice ----

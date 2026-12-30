@@ -2,3 +2,5 @@
 .git
 .DS_Store
 *bolo-voices*.json
+supabase
+README.md
