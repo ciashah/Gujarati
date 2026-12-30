@@ -100,19 +100,128 @@ function page(tab, ...body) {
     h('header.top', h('b.brand', 'Bolo'),
       h('button.who', { onclick: settings }, S.me()?.name || 'Settings')),
     h('.page', body),
-    h('nav.tabs', item('learn', 'Learn', home), item('talk', 'Talk', talk), item('voices', 'Voices', () => voices())));
+    h('nav.tabs', item('learn', 'Learn', home), item('talk', 'Talk', talk), item('progress', 'Progress', () => progress()), item('voices', 'Voices', () => voices())));
 }
 
 // ---- who's practising ----
 function chooser() {
+  S.lock();
+  const people = S.people(), msg = h('p.note', { role: 'alert' });
   const input = h('input', { id: 'name', autocomplete: 'off', maxlength: '20', placeholder: 'First name' });
+  const enter = (p) => (p.hasPin
+    ? pinScreen({ title: `Kem chho, ${p.name}?`, label: 'Your PIN', back: chooser, help: 'Forgotten it? A parent can reset it under For parents.',
+      onPin: async (pin) => await S.unlock(p.id, pin) || void home() })
+    : choosePin({ title: `Choose a PIN, ${p.name}`, back: chooser, save: async (pin) => { await S.claim(p.id, pin); home(); } }));
   show(h('.page.narrow.welcome',
-    S.me() && h('button.back', { onclick: settings }, '‹ Back'),
     h('h1', 'Who’s practising?'),
-    h('.stack', S.profiles().map((p) => h('button.row', { onclick: () => { S.selectProfile(p.id); home(); } }, h('b', p.name)))),
-    h('form', { onsubmit: (e) => { e.preventDefault(); const n = input.value.trim(); if (n) { S.addProfile(n); home(); } else input.focus(); } },
-      h('label', { for: 'name' }, S.profiles().length ? 'Add someone else' : 'Your name'),
-      h('.inline', input, h('button.primary', 'Start')))));
+    h('.stack', people.map((p) => h('button.row', { onclick: () => enter(p) }, h('b', p.name), !p.hasPin && h('small', 'Needs a PIN')))),
+    h('form', { onsubmit: (e) => {
+      e.preventDefault();
+      const n = input.value.trim();
+      if (!n) return input.focus();
+      if (S.nameTaken(n)) { msg.textContent = 'That name is already here. Tap it above, or add an initial.'; return; }
+      choosePin({ title: `Choose a PIN, ${n}`, back: chooser, save: async (pin) => { await S.addProfile(n, pin); home(); } });
+    } },
+      h('label', { for: 'name' }, people.length ? 'Add someone else' : 'Your name'),
+      h('.inline', input, h('button.primary', 'Next')), msg),
+    h('button.sound.quiet.parents', { onclick: parentDoor }, 'For parents')));
+}
+// onPin returns a message when the PIN is refused, or moves to another screen.
+function pinScreen({ title, label, back, help, onPin }) {
+  const input = h('input.pin', { id: 'pin', type: 'text', inputmode: 'numeric', maxlength: '4', autocomplete: 'off', 'aria-describedby': 'pin-msg' });
+  const msg = h('p.note.silent', { id: 'pin-msg', role: 'alert' });
+  let busy = false;
+  const go = async () => {
+    if (busy) return;
+    if (input.value.length !== 4) { msg.textContent = 'Enter all 4 digits.'; return; }
+    busy = true;
+    let problem;
+    try { problem = await onPin(input.value); } catch (e) { console.error(e); problem = 'That didn’t work. Try again.'; }
+    busy = false;
+    if (problem) { msg.textContent = problem; input.value = ''; input.focus(); }
+  };
+  input.addEventListener('input', () => { input.value = input.value.replace(/\D/g, ''); msg.textContent = ''; if (input.value.length === 4) go(); });
+  show(h('.page.narrow.welcome',
+    h('button.back', { onclick: back }, '‹ Back'), h('h1', title),
+    h('form', { onsubmit: (e) => { e.preventDefault(); go(); } },
+      h('label', { for: 'pin' }, label), h('.inline', input, h('button.primary', 'OK')), msg),
+    help && h('p.note', help)));
+  input.focus();
+}
+function choosePin({ title, back, help, save }) {
+  const first = () => pinScreen({ title, label: 'New 4-digit PIN', back, help, onPin: (a) => {
+    pinScreen({ title, label: 'Type it once more', back: first, onPin: async (b) => (a === b ? save(b) : 'Those two didn’t match. Try again, or go back to choose another.') });
+  } });
+  first();
+}
+
+// ---- parents ----
+function parentDoor() {
+  if (S.hasParent()) {
+    return pinScreen({ title: 'For parents', label: 'Parent PIN', back: chooser, onPin: async (pin) => await S.unlock('parent', pin) || void parents() });
+  }
+  choosePin({ title: 'Set a parent PIN', back: chooser, help: 'It opens everyone’s reports and can reset their PINs. Write it down: it can’t be recovered.',
+    save: async (pin) => { await S.createParent(pin); parents(); } });
+}
+function parents() {
+  if (!S.isParent()) return chooser();
+  const people = S.people();
+  show(h('.page.narrow', h('button.back', { onclick: chooser }, '‹ Lock and leave'), h('h1', 'For parents'),
+    people.length ? h('ul.phrases', people.map((p) => h('li',
+      h('div', h('b', p.name), !p.hasPin && h('span.en.note', 'Will choose a new PIN next time')),
+      h('.acts', h('button.sound', { onclick: () => progress(p.id) }, 'Report'),
+        p.hasPin && h('button.sound.quiet', { onclick: () => { if (confirm(`Reset ${p.name}’s PIN? They’ll choose a new one next time. Progress is kept.`)) { S.resetPin(p.id); parents(); } } }, 'Reset PIN'),
+        h('button.sound.quiet', { onclick: () => { if (confirm(`Remove ${p.name} and all their progress? This can’t be undone.`)) { S.removeProfile(p.id); parents(); } } }, 'Remove')))))
+      : h('p.sub', 'Nobody has been added yet.')));
+}
+
+// ---- progress report ----
+const longDay = (d) => d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+function progress(id) {
+  const parent = S.isParent(), r = S.report(id || S.me()?.id);
+  if (!r) return chooser();
+  const status = h('p.note', { role: 'status' });
+  const stat = (n, label) => h('.stat', h('b', String(n)), h('span', label));
+  const body = [
+    parent && h('button.back', { onclick: parents }, '‹ Everyone'),
+    h('h1', parent ? `${r.name}’s progress` : 'Your progress'),
+    h('p.sub', r.lastDay ? `Last practised ${longDay(new Date(`${r.lastDay}T12:00`))}.` : 'No practice yet. Finish a lesson and it will show up here.'),
+    h('.stats', stat(`${r.learned} of ${r.total}`, 'phrases learned'), stat(r.sticking, 'remembered over several days'),
+      stat(r.days, 'days practised in the last 30'), stat(r.firstTime == null ? '–' : `${r.firstTime}%`, 'right first time, last 30 days')),
+    h('h2', 'Phrases practised each day'), dayChart(r.daily),
+    h('h2', 'Topics'), h('ul.meters', r.topics.map((t) => h('li', h('div', h('b', t.title), h('small', `${t.learned} of ${t.total} learned, ${t.sticking} remembered`)),
+      h('progress', { max: t.total, value: t.learned, 'aria-label': `${t.title}: ${t.learned} of ${t.total} learned` })))),
+    r.tricky.length > 0 && [h('h2', 'Worth practising together'), h('ul.phrases', r.tricky.map((p) => h('li', h('div', gujarati(p), h('span.en', p.en)))))],
+    h('h2', 'Conversations'), h('ul.meters', r.convos.map((c) => h('li', h('div', h('b', c.title), h('small', c.times ? `Finished ${c.times === 1 ? 'once' : `${c.times} times`}` : 'Not finished yet'))))),
+    h('p.tip.after', 'Speaking is self-marked, so “right first time” is partly their own judgement. This covers practice on this device only.'),
+    h('button.secondary', { onclick: () => shareReport(r, status) }, 'Share this report'), status];
+  if (parent) show(h('.page', body)); else page('progress', body);
+}
+function dayChart(days) {
+  const n = (d) => d.ok + d.miss, max = Math.max(...days.map(n), 1);
+  const say = (d) => `${longDay(d.date)}: ${n(d) ? `${n(d)} phrase${n(d) === 1 ? '' : 's'}, ${d.ok} right first time` : d.practised ? 'practised (count not recorded)' : 'no practice'}`;
+  const idle = `Last 14 days. Busiest day: ${Math.max(...days.map(n))}.`;
+  const read = h('p.note', { 'aria-live': 'polite' }, idle);
+  const reset = () => { read.textContent = idle; };
+  return h('.chart',
+    h('.bars', { onmouseleave: reset }, days.map((d) => {
+      const on = () => { read.textContent = say(d); };
+      return h('button.bar', { 'aria-label': say(d), onmouseenter: on, onfocus: on, onclick: on },
+        h('i', { style: `height:${(n(d) / max) * 100}%` }), h('small', { 'aria-hidden': 'true' }, String(d.date.getDate())));
+    })), read,
+    h('details', h('summary', 'See as a table'), h('table', h('thead', h('tr', h('th', 'Day'), h('th', 'Phrases'), h('th', 'Right first time'))),
+      h('tbody', days.map((d) => h('tr', h('td', longDay(d.date)), h('td', String(n(d))), h('td', String(d.ok))))))));
+}
+async function shareReport(r, status) {
+  const text = [`${r.name}’s Gujarati progress, ${new Date().toLocaleDateString()}`,
+    `Learned ${r.learned} of ${r.total} phrases; ${r.sticking} remembered over several days.`,
+    `Practised on ${r.days} of the last 30 days.${r.firstTime == null ? '' : ` Right first time: ${r.firstTime}%.`}`, '',
+    ...r.topics.map((t) => `${t.title}: ${t.learned} of ${t.total}`),
+    ...(r.tricky.length ? ['', 'Worth practising:', ...r.tricky.map((p) => `${p.ro} (${p.en})`)] : [])].join('\n');
+  try {
+    if (navigator.share) await navigator.share({ text });
+    else { await navigator.clipboard.writeText(text); status.textContent = 'Copied. Paste it into a message or email.'; }
+  } catch (e) { if (e.name !== 'AbortError') status.textContent = 'Sharing didn’t work on this device.'; }
 }
 
 // ---- learn ----
@@ -275,6 +384,7 @@ function runConvo(c) {
   function draw() {
     const head = h('header.top.session', h('button.back', { onclick: talk }, 'Close'), h('progress', { max: c.turns.length, value: i, 'aria-label': 'Conversation progress' }));
     if (i === c.turns.length) {
+      S.finishConvo(c.id);
       return show(head, h('.page.narrow.step', h('h1', 'That was a whole conversation.'), h('.log', log.map(([l, m]) => bubble(l, m))),
         h('.pair', h('button.secondary', { onclick: () => runConvo(c) }, 'Go again'), h('button.primary', { onclick: talk }, 'Finish'))));
     }
@@ -401,11 +511,24 @@ function settings() {
   const opt = (v, label) => h('label.radio', h('input', { type: 'radio', name: 'show', checked: S.show() === v, onchange: () => S.setShow(v) }), label);
   page('', h('button.back', { onclick: home }, '‹ Back to lessons'), h('h1', me.name),
     h('fieldset', h('legend', 'Show Gujarati as'), opt('both', 'Script and pronunciation'), opt('roman', 'Pronunciation only'), opt('script', 'Script only')),
-    h('.stack.gap', h('button.secondary', { onclick: chooser }, 'Switch person'),
-      h('button.sound.quiet', { onclick: () => { if (confirm(`Remove ${me.name} and all their progress? This can’t be undone.`)) { S.removeProfile(me.id); chooser(); } } }, `Remove ${me.name}`)));
+    h('.stack.gap', h('button.secondary', { onclick: changePin }, 'Change my PIN'),
+      h('button.secondary', { onclick: chooser }, 'Lock and switch person')));
+}
+function changePin() {
+  pinScreen({ title: 'Change your PIN', label: 'Current PIN', back: settings, onPin: async (old) => {
+    const again = await S.changePin(old, old); // checks the current PIN without changing it
+    if (again) return again;
+    choosePin({ title: 'Change your PIN', back: settings, save: async (pin) => { await S.changePin(old, pin); settings(); } });
+  } });
 }
 
 // ---- start ----
 try { await A.openAudio(); } catch (e) { console.warn('Recordings unavailable', e); }
-home();
+chooser();
+// Lock again when the app has been out of sight for a while.
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) hiddenAt = Date.now();
+  else if (hiddenAt && Date.now() - hiddenAt > 5 * 60000 && (S.me() || S.isParent())) chooser();
+});
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch((e) => console.warn('Offline mode unavailable', e));
