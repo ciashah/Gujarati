@@ -53,7 +53,9 @@ export function voiceKind() {
 }
 // Gujarati and Devanagari sit at matching positions in Unicode, 0x180 apart,
 // so a Hindi voice can read Gujarati aloud reasonably well.
-export const toDevanagari = (s) => s.replace(/[\u0A81-\u0AEF]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x180));
+// The Hindi voice reads a lone "nav" (nine) as short for November; a final virama stops that.
+export const toDevanagari = (s) => s.replace(/[\u0A81-\u0AEF]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x180))
+  .replace(/(^|[^\u0900-\u097F])नव(?![\u0900-\u097F])/g, '$1नव्');
 
 export function sourceOf(line) {
   if (clips.has(line.id)) return 'family';
