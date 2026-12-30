@@ -107,6 +107,7 @@ function page(tab, ...body) {
 function chooser() {
   const input = h('input', { id: 'name', autocomplete: 'off', maxlength: '20', placeholder: 'First name' });
   show(h('.page.narrow.welcome',
+    S.me() && h('button.back', { onclick: settings }, '‹ Back'),
     h('h1', 'Who’s practising?'),
     h('.stack', S.profiles().map((p) => h('button.row', { onclick: () => { S.selectProfile(p.id); home(); } }, h('b', p.name)))),
     h('form', { onsubmit: (e) => { e.preventDefault(); const n = input.value.trim(); if (n) { S.addProfile(n); home(); } else input.focus(); } },
@@ -398,7 +399,7 @@ function settings() {
   const me = S.me();
   if (!me) return chooser();
   const opt = (v, label) => h('label.radio', h('input', { type: 'radio', name: 'show', checked: S.show() === v, onchange: () => S.setShow(v) }), label);
-  page('', h('h1', me.name),
+  page('', h('button.back', { onclick: home }, '‹ Back to lessons'), h('h1', me.name),
     h('fieldset', h('legend', 'Show Gujarati as'), opt('both', 'Script and pronunciation'), opt('roman', 'Pronunciation only'), opt('script', 'Script only')),
     h('.stack.gap', h('button.secondary', { onclick: chooser }, 'Switch person'),
       h('button.sound.quiet', { onclick: () => { if (confirm(`Remove ${me.name} and all their progress? This can’t be undone.`)) { S.removeProfile(me.id); chooser(); } } }, `Remove ${me.name}`)));
