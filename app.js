@@ -117,17 +117,23 @@ function chooser() {
     : choosePin({ title: `Choose a PIN, ${p.name}`, back: chooser, save: async (pin) => { await S.claim(p.id, pin); home(); } }));
   show(h('.page.narrow.welcome',
     h('h1', 'Who’s practising?'),
+    !people.length && h('section.already',
+      h('h2', 'Already use Bolo on another device?'),
+      h('p', 'Don’t start again. Bring your profile here with a code from a parent.'),
+      h('button.primary', { onclick: codeScreen }, 'I have a code')),
+    !people.length && h('h2', 'New to Bolo?'),
     h('.stack', people.map((p) => h('button.row', { onclick: () => enter(p) }, h('b', p.name), !p.hasPin && h('small', 'Needs a PIN')))),
     h('form', { onsubmit: (e) => {
       e.preventDefault();
       const n = input.value.trim();
       if (!n) return input.focus();
       if (S.nameTaken(n)) { msg.textContent = 'That name is already here. Tap it above, or add an initial.'; return; }
-      choosePin({ title: `Choose a PIN, ${n}`, back: chooser, save: async (pin) => { await S.addProfile(n, pin); home(); } });
+      choosePin({ title: `Choose a PIN, ${n}`, back: chooser, help: 'This makes a new, empty profile. If you already have one on another device, go back and tap “I have a code”.',
+        save: async (pin) => { await S.addProfile(n, pin); home(); } });
     } },
       h('label', { for: 'name' }, people.length ? 'Add someone else' : 'Your name'),
       h('.inline', input, h('button.primary', 'Next')), msg),
-    h('.parents', h('button.sound.quiet', { onclick: codeScreen }, 'I have a code'), h('button.sound.quiet', { onclick: parentDoor }, 'For parents'))));
+    h('.parents', people.length > 0 && h('button.sound.quiet', { onclick: codeScreen }, 'I have a code'), h('button.sound.quiet', { onclick: parentDoor }, 'For parents'))));
 }
 // Connect this device to a child who already practises on another one.
 function codeScreen() {
@@ -136,12 +142,12 @@ function codeScreen() {
     const got = await Y.redeem(input.value);
     const old = S.profileForChild(got.child);
     if (old) { S.setLink(old.id, got); Y.syncNow(); return chooser(); }
-    choosePin({ title: `Choose a PIN, ${got.child.name}`, back: chooser, help: 'This PIN is only for this device.', save: async (pin) => {
+    choosePin({ title: `Choose a PIN, ${got.child.name}`, back: chooser, help: 'Each device has its own PIN. You can use the same one as before.', save: async (pin) => {
       await S.addProfile(got.child.name, pin); S.setLink(S.me().id, got); home(); Y.syncNow();
     } });
   }, h('label', { for: 'code' }, 'Code'), input);
   show(h('.page.narrow.welcome', h('button.back', { onclick: chooser }, '‹ Back'), h('h1', 'Connect this device'),
-    h('p.sub', 'A parent can make a code under For parents. It works once, for 15 minutes.'), form));
+    h('p.sub', 'On the device you already use, a parent opens For parents, signs in, turns on sync for you and taps Get a code. It works once, for 15 minutes.'), form));
   input.focus();
 }
 // A form whose button waits for the server and shows what went wrong.
