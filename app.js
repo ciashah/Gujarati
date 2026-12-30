@@ -36,12 +36,27 @@ function gujarati(line, big) {
     mode !== 'roman' && h('span.script', { lang: 'gu' }, line.gu),
     mode !== 'script' && h(mode === 'roman' ? 'span.roman.lead' : 'span.roman', line.ro));
 }
+// Shows when sound is playing, and says so when none comes out.
+function soundBtn(label, start, { cls = '', aria } = {}) {
+  const b = h(`button.sound${cls}`, { 'aria-label': aria, onclick: async () => {
+    b.parentElement.querySelector('.silent')?.remove();
+    b.classList.add('playing');
+    const run = b.run = {};
+    const result = await start();
+    if (b.run !== run) return;
+    b.classList.remove('playing');
+    if (result === 'silent' && b.isConnected && !b.parentElement.querySelector('.silent')) {
+      b.parentElement.append(h('p.note.silent', { role: 'alert' }, 'No sound came out. This browser may be blocking the computer voice. Try again, open the app in Safari or Chrome, or record the line under Voices.'));
+    }
+  } }, label);
+  return b;
+}
 function listen(line) {
   const src = A.sourceOf(line);
   if (src === 'none') return h('p.note', 'No voice for this one yet. Record it under Voices.');
   return h('.listen',
-    h('button.sound', { onclick: () => A.play(line) }, 'Listen'),
-    h('button.sound.quiet', { onclick: () => A.play(line, true) }, 'Slowly'),
+    soundBtn('Listen', () => A.play(line)),
+    soundBtn('Slowly', () => A.play(line, true), { cls: '.quiet' }),
     src === 'hindi' && h('span.note', 'Approximate computer voice'));
 }
 // Record yourself, then play it back against the model.
@@ -64,7 +79,7 @@ function trySaying(line) {
         btn.textContent = 'Record again'; btn.classList.remove('live');
         if (url) URL.revokeObjectURL(url);
         url = URL.createObjectURL(blob);
-        extra.replaceChildren(h('button.sound', { onclick: () => A.playUrl(url) }, 'Hear yourself'));
+        extra.replaceChildren(soundBtn('Hear yourself', () => A.playUrl(url)));
         A.playUrl(url);
       }
     } catch (e) {
@@ -126,7 +141,7 @@ function topic(id) {
     h('button.primary', { onclick: () => runLesson(u) }, fresh ? 'Start the next lesson' : 'Practise again'),
     h('ul.phrases', u.phrases.map((p) => h('li',
       h('div', gujarati(p), h('span.en', p.en)),
-      A.sourceOf(p) !== 'none' && h('button.sound', { onclick: () => A.play(p), 'aria-label': `Listen: ${p.en}` }, 'Listen')))));
+      A.sourceOf(p) !== 'none' && h('.acts', soundBtn('Listen', () => A.play(p), { aria: `Listen: ${p.en}` }))))));
 }
 
 // ---- session runner: a queue of steps; a missed step comes back at the end ----
@@ -334,7 +349,7 @@ function studioRow(line, changed, custom) {
     li.replaceChildren(
       h('div', gujarati(line), h('span.en', line.en), msg),
       h('.acts',
-        has && h('button.sound', { onclick: () => A.play(line) }, 'Play'),
+        has && soundBtn('Play', () => A.play(line)),
         A.canRecord() && h('button.mic.small', { onclick: toggle }, has ? 'Redo' : 'Record'),
         has && h('button.sound.quiet', { onclick: async () => {
           if (confirm(`Delete the recording of “${line.ro}”?`)) { await A.deleteClip(line.id); changed(); draw(); }

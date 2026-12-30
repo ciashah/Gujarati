@@ -54,30 +54,60 @@ export function sourceOf(line) {
 }
 
 let player = null;
+let speech = null; // kept so the browser can't discard it mid-sentence
+let turn = 0; // each new sound makes older ones stale
+let timer = null;
 export function stop() {
-  player?.pause(); player = null;
-  window.speechSynthesis?.cancel();
+  turn++;
+  clearTimeout(timer);
+  player?.pause(); player = null; speech = null;
+  const sp = window.speechSynthesis;
+  // Safari can drop the next line after an unneeded cancel().
+  if (sp && (sp.speaking || sp.pending)) { sp.cancel(); return true; }
+  return false;
 }
-export function playUrl(url) {
+// Both players resolve to 'done', 'stopped' (something else took over) or 'silent' (no sound came out).
+export function playUrl(url, slow = false) {
   stop();
-  player = new Audio(url);
-  return player.play().catch(() => {}); // browsers may refuse sound before the first tap
+  const mine = turn, a = new Audio(url);
+  player = a;
+  if (slow) a.playbackRate = 0.7;
+  return new Promise((ok) => {
+    const fin = (r) => ok(mine === turn ? r : 'stopped');
+    a.onended = () => fin('done');
+    a.onpause = () => { if (!a.ended) fin('stopped'); };
+    a.onerror = () => fin('silent');
+    a.play().catch(() => fin('silent'));
+  });
 }
 export function play(line, slow = false) {
   const src = sourceOf(line);
-  if (src === 'family') {
-    playUrl(clips.get(line.id).url);
-    if (player && slow) player.playbackRate = 0.7;
-    return;
-  }
-  stop();
-  if (src === 'none') return;
+  if (src === 'family') return playUrl(clips.get(line.id).url, slow);
+  const interrupted = stop(), mine = turn;
+  if (src === 'none') return Promise.resolve('silent');
   const text = line.gu.replace(/…/g, ', ');
   const u = new SpeechSynthesisUtterance(src === 'hindi' ? toDevanagari(text) : text);
   u.voice = voiceFor(src === 'hindi' ? 'hi' : 'gu');
   u.lang = u.voice.lang;
   u.rate = slow ? 0.55 : 0.85;
-  speechSynthesis.speak(u);
+  speech = u;
+  return new Promise((ok) => {
+    let started = false, sentAt = 0;
+    // The shortest real word takes over 400 ms; some embedded browsers only pretend to speak.
+    const tooQuick = () => performance.now() - sentAt < Math.max(300, text.length * 20);
+    const fin = (r) => ok(mine === turn ? r : 'stopped');
+    u.onstart = () => { started = true; };
+    u.onend = () => fin(started && !tooQuick() ? 'done' : 'silent');
+    u.onerror = () => fin('silent');
+    const go = () => {
+      if (mine !== turn) return ok('stopped');
+      sentAt = performance.now();
+      speechSynthesis.speak(u);
+      timer = setTimeout(() => { if (!started) fin('silent'); }, 3000);
+    };
+    // After a real cancel(), Safari and Chrome need a moment before speaking again.
+    if (interrupted) setTimeout(go, 80); else go();
+  });
 }
 
 // ---- microphone ----

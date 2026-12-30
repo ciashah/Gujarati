@@ -44,6 +44,9 @@ progress::-webkit-progress-value { background: var(--gold); border-radius: 8px; 
 .secondary { border: 2px solid var(--line); font-weight: 600; background: var(--card); }
 .sound { background: var(--tint); font-weight: 600; }
 .sound.quiet { background: none; color: var(--soft); text-decoration: underline; text-underline-offset: 3px; }
+.sound:active, .primary:active, .secondary:active, .mic:active { transform: scale(.96); }
+.sound.playing { background: var(--gold); color: #2a1a00; text-decoration: none; }
+.silent { flex-basis: 100%; color: var(--bad); }
 .mic { border: 2px solid var(--rose); color: var(--rose); font-weight: 600; }
 .mic.live { background: var(--rose); color: var(--bg); }
 
